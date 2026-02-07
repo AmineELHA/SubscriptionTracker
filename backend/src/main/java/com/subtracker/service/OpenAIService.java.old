@@ -1,0 +1,165 @@
+package com.subtracker.service;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.subtracker.dto.ExtractedSubscriptionData;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.*;
+import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestTemplate;
+
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.Map;
+
+@Service
+@RequiredArgsConstructor
+@Slf4j
+public class OpenAIService {
+
+    @Value("${openai.api.key}")
+    private String apiKey;
+
+    @Value("${openai.api.url}")
+    private String apiUrl;
+
+    @Value("${openai.api.model}")
+    private String model;
+
+    @Value("${openai.api.max-tokens}")
+    private Integer maxTokens;
+
+    private final RestTemplate restTemplate = new RestTemplate();
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    public ExtractedSubscriptionData extractSubscriptionsFromImage(byte[] imageData, String mimeType) {
+        try {
+            log.info("Calling OpenAI Vision API to extract subscriptions...");
+            
+            // Encode image to base64
+            String base64Image = Base64.getEncoder().encodeToString(imageData);
+            String dataUrl = "data:" + mimeType + ";base64," + base64Image;
+
+            // Build request
+            Map<String, Object> requestBody = buildRequestBody(dataUrl);
+            
+            // Set headers
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.APPLICATION_JSON);
+            headers.setBearerAuth(apiKey);
+
+            HttpEntity<Map<String, Object>> request = new HttpEntity<>(requestBody, headers);
+
+            // Call API
+            ResponseEntity<String> response = restTemplate.exchange(
+                apiUrl,
+                HttpMethod.POST,
+                request,
+                String.class
+            );
+
+            if (response.getStatusCode() == HttpStatus.OK && response.getBody() != null) {
+                return parseAIResponse(response.getBody());
+            } else {
+                log.error("OpenAI API returned non-200 status: {}", response.getStatusCode());
+                throw new RuntimeException("Failed to extract data from OpenAI API");
+            }
+
+        } catch (Exception e) {
+            log.error("Error calling OpenAI API", e);
+            throw new RuntimeException("Failed to process image with AI: " + e.getMessage(), e);
+        }
+    }
+
+    private Map<String, Object> buildRequestBody(String imageDataUrl) {
+        Map<String, Object> body = new HashMap<>();
+        body.put("model", model);
+        body.put("max_tokens", maxTokens);
+
+        // Build messages
+        Map<String, Object> message = new HashMap<>();
+        message.put("role", "user");
+
+        // Build content array with text and image
+        Map<String, String> textContent = new HashMap<>();
+        textContent.put("type", "text");
+        textContent.put("text", buildPrompt());
+
+        Map<String, Object> imageContent = new HashMap<>();
+        imageContent.put("type", "image_url");
+        Map<String, String> imageUrl = new HashMap<>();
+        imageUrl.put("url", imageDataUrl);
+        imageContent.put("image_url", imageUrl);
+
+        message.put("content", new Object[]{textContent, imageContent});
+        body.put("messages", new Object[]{message});
+
+        return body;
+    }
+
+    private String buildPrompt() {
+        return """
+            Analyze this bank statement image and extract all recurring subscription charges.
+            Return ONLY a valid JSON object with the following structure (no markdown, no extra text):
+            
+            {
+              "subscriptions": [
+                {
+                  "name": "Service name (e.g., Netflix, Spotify)",
+                  "amount": 15.99,
+                  "currency": "USD",
+                  "transactionDate": "2026-02-01",
+                  "billingCycle": "MONTHLY",
+                  "merchantDescription": "Original merchant name from statement",
+                  "confidence": 0.95
+                }
+              ]
+            }
+            
+            Rules:
+            - Only include transactions that appear to be subscriptions (recurring services, streaming, software, etc.)
+            - billingCycle must be one of: DAILY, WEEKLY, MONTHLY, QUARTERLY, YEARLY
+            - Infer billing cycle from merchant name or amount patterns if possible, default to MONTHLY
+            - confidence is a number between 0.0 and 1.0 indicating certainty it's a subscription
+            - If no subscriptions found, return {"subscriptions": []}
+            - Return valid JSON only, no markdown formatting
+            """;
+    }
+
+    private ExtractedSubscriptionData parseAIResponse(String responseBody) {
+        try {
+            JsonNode root = objectMapper.readTree(responseBody);
+            
+            // Extract the content from OpenAI response
+            String content = root.path("choices")
+                .get(0)
+                .path("message")
+                .path("content")
+                .asText();
+
+            log.info("AI Response content: {}", content);
+
+            // Clean up content (remove markdown code blocks if present)
+            content = content.trim();
+            if (content.startsWith("```json")) {
+                content = content.substring(7);
+            }
+            if (content.startsWith("```")) {
+                content = content.substring(3);
+            }
+            if (content.endsWith("```")) {
+                content = content.substring(0, content.length() - 3);
+            }
+            content = content.trim();
+
+            // Parse the extracted JSON
+            return objectMapper.readValue(content, ExtractedSubscriptionData.class);
+
+        } catch (Exception e) {
+            log.error("Error parsing AI response", e);
+            throw new RuntimeException("Failed to parse AI response: " + e.getMessage(), e);
+        }
+    }
+}
